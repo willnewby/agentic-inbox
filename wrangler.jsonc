@@ -1,8 +1,15 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "agentic-inbox",
+	"name": "simpletel-inbox",
 	"compatibility_date": "2025-11-28",
 	"main": "./workers/app.ts",
+	"workers_dev": true,
+	"routes": [
+		{
+			"pattern": "inbox.simpletel.dev",
+			"custom_domain": true
+		}
+	],
 	"observability": {
 		"enabled": true
 	},
@@ -14,7 +21,7 @@
 		// TEAM_DOMAIN may be the base Access URL or the full /cdn-cgi/access/certs URL.
 		// The worker now fails closed outside local development if Access is not configured.
 		// DOMAINS is enforced for mailbox creation, outbound sender domains, and inbound routing.
-		"DOMAINS": "example.com",
+		"DOMAINS": "simpletel.dev",
 		"EMAIL_ADDRESSES": []
 	},
 	"send_email": [
@@ -26,8 +33,8 @@
 	"r2_buckets": [
 		{
 			"binding": "BUCKET",
-			"bucket_name": "agentic-inbox",
-			"preview_bucket_name": "agentic-inbox"
+			"bucket_name": "simpletel-inbox",
+			"preview_bucket_name": "simpletel-inbox"
 		}
 	],
 	"ai": {
