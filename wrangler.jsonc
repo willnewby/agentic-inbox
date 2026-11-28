@@ -13,6 +13,7 @@
 		// Production deploys must also define POLICY_AUD and TEAM_DOMAIN.
 		// TEAM_DOMAIN may be the base Access URL or the full /cdn-cgi/access/certs URL.
 		// The worker now fails closed outside local development if Access is not configured.
+		// DOMAINS is enforced for mailbox creation, outbound sender domains, and inbound routing.
 		"DOMAINS": "example.com",
 		"EMAIL_ADDRESSES": []
 	},

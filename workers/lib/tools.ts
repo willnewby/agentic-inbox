@@ -25,7 +25,10 @@ import {
 	generateMessageId,
 	buildReferencesChain,
 	buildThreadingHeaders,
+	parseDomains,
+	isAllowedEmailDomain,
 } from "./email-helpers";
+import { MAX_BODY_LENGTH } from "./schemas";
 import { verifyDraft } from "./ai";
 import { sendEmail } from "../email-sender";
 import { Folders } from "../../shared/folders";
@@ -131,7 +134,28 @@ export async function toolDraftReply(
 	| { status: "draft_saved"; draftId: string; message: string; draft: Record<string, string> }
 	| { error: string }
 > {
+	if (params.body.length > MAX_BODY_LENGTH) {
+		return { error: "Draft body is too large" };
+	}
+	if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+		return { error: "Mailbox domain is not configured in DOMAINS" };
+	}
+
 	const stub = getMailboxStub(env, mailboxId);
+
+	// Resolve the original first: the reply recipient is bound to its sender,
+	// so a prompt-injected model cannot redirect a reply to another address.
+	const original = (await stub.getEmail(params.originalEmailId)) as EmailFull | null;
+	if (!original) {
+		return { error: "Original email not found" };
+	}
+
+	const originalSender = original.sender?.trim().toLowerCase();
+	if (originalSender && params.to.trim().toLowerCase() !== originalSender) {
+		return {
+			error: `Reply recipient must match the original sender (${original.sender})`,
+		};
+	}
 
 	// Verify/sanitize if requested
 	let processedBody = params.body.trim();
@@ -149,19 +173,14 @@ export async function toolDraftReply(
 	}
 
 	const draftId = crypto.randomUUID();
-
-	// Get the original email for thread_id and quoted text
-	const original = (await stub.getEmail(params.originalEmailId)) as EmailFull | null;
-	const threadId = original?.thread_id || params.originalEmailId;
+	const threadId = original.thread_id || original.id;
 
 	// Append quoted original message
-	const quotedBlock = original
-		? buildQuotedReplyBlock({
-				date: original.date,
-				sender: original.sender || params.to,
-				body: original.body ?? undefined,
-			})
-		: "";
+	const quotedBlock = buildQuotedReplyBlock({
+		date: original.date,
+		sender: original.sender || params.to,
+		body: original.body ?? undefined,
+	});
 	const bodyHtml = processedBody + quotedBlock;
 
 	await stub.createEmail(
@@ -170,7 +189,7 @@ export async function toolDraftReply(
 			id: draftId,
 			subject: params.subject,
 			sender: mailboxId.toLowerCase(),
-			recipient: params.to.toLowerCase(),
+			recipient: (originalSender || params.to).toLowerCase(),
 			date: new Date().toISOString(),
 			body: bodyHtml,
 			in_reply_to: params.originalEmailId,
@@ -213,6 +232,13 @@ export async function toolDraftEmail(
 	| { status: string; draftId: string; threadId?: string; message: string; draft?: Record<string, string> }
 	| { error: string }
 > {
+	if (params.body.length > MAX_BODY_LENGTH) {
+		return { error: "Draft body is too large" };
+	}
+	if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+		return { error: "Mailbox domain is not configured in DOMAINS" };
+	}
+
 	const stub = getMailboxStub(env, mailboxId);
 
 	let processedBody = params.body.trim();
@@ -284,6 +310,10 @@ export async function toolUpdateDraft(
 	| { status: string; newDraftId: string; oldDraftId: string; message: string }
 	| { error: string }
 > {
+	if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+		return { error: "Mailbox domain is not configured in DOMAINS" };
+	}
+
 	const stub = getMailboxStub(env, mailboxId);
 
 	const oldDraft = (await stub.getEmail(params.draftId)) as EmailFull | null;
@@ -294,6 +324,9 @@ export async function toolUpdateDraft(
 	// Verify the body BEFORE deleting the old draft to prevent data loss
 	const newDraftId = crypto.randomUUID();
 	const rawBody = params.bodyHtml ?? oldDraft.body ?? "";
+	if (rawBody.length > MAX_BODY_LENGTH) {
+		return { error: "Draft body is too large" };
+	}
 	const verifiedBody = await verifyDraft(env.AI, rawBody);
 
 	if (!verifiedBody) {
@@ -403,6 +436,13 @@ export async function toolSendReply(
 	| { status: "sent"; messageId: string; message: string }
 	| { error: string }
 > {
+	if (params.bodyHtml.length > MAX_BODY_LENGTH) {
+		return { error: "Reply body is too large" };
+	}
+	if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+		return { error: "Mailbox domain is not configured in DOMAINS" };
+	}
+
 	const stub = getMailboxStub(env, mailboxId);
 
 	// Check send rate limit
@@ -416,9 +456,18 @@ export async function toolSendReply(
 		return { error: "Original email not found" };
 	}
 
+	// A reply must go back to the original sender, not to an address chosen
+	// by the model or an MCP client. This blocks prompt-injected redirects.
+	const originalSender = originalEmail.sender?.trim().toLowerCase();
+	if (originalSender && params.to.trim().toLowerCase() !== originalSender) {
+		return {
+			error: `Reply recipient must match the original sender (${originalEmail.sender})`,
+		};
+	}
+
 	const { originalMsgId, references, threadId } = buildReferencesChain(originalEmail);
 	const fromDomain = mailboxId.split("@")[1];
-	if (!fromDomain) throw new Error("Invalid mailbox email address");
+	if (!fromDomain) return { error: "Invalid mailbox email address" };
 	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
 
 	// Verify and append quoted original message
@@ -481,6 +530,13 @@ export async function toolSendEmail(
 	| { status: "sent"; messageId: string; message: string }
 	| { error: string }
 > {
+	if (params.bodyHtml.length > MAX_BODY_LENGTH) {
+		return { error: "Email body is too large" };
+	}
+	if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+		return { error: "Mailbox domain is not configured in DOMAINS" };
+	}
+
 	const stub = getMailboxStub(env, mailboxId);
 
 	// Check send rate limit
@@ -490,7 +546,7 @@ export async function toolSendEmail(
 	}
 
 	const fromDomain = mailboxId.split("@")[1];
-	if (!fromDomain) throw new Error("Invalid mailbox email address");
+	if (!fromDomain) return { error: "Invalid mailbox email address" };
 	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
 
 	const sanitizedBody = await verifyDraft(env.AI, params.bodyHtml);

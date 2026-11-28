@@ -7,15 +7,26 @@ import { cors } from "hono/cors";
 import PostalMime from "postal-mime";
 import { z } from "zod";
 import { sendEmail } from "./email-sender";
-import { storeAttachments, type StoredAttachment } from "./lib/attachments";
+import {
+	storeAttachments,
+	deleteAttachmentsForEmails,
+	type StoredAttachment,
+} from "./lib/attachments";
 import {
 	validateSender,
 	SenderValidationError,
 	generateMessageId,
 	buildThreadingHeaders,
 	listMailboxes,
+	parseDomains,
+	isAllowedEmailDomain,
 } from "./lib/email-helpers";
-import { SendEmailRequestSchema } from "./lib/schemas";
+import {
+	SendEmailRequestSchema,
+	MailboxSettingsSchema,
+	MAX_BODY_LENGTH,
+	MAX_SUBJECT_LENGTH,
+} from "./lib/schemas";
 import { handleReplyEmail, handleForwardEmail } from "./routes/reply-forward";
 import { Folders } from "../shared/folders";
 import type { Env } from "./types";
@@ -27,19 +38,23 @@ type AppContext = Context<MailboxContext>;
 
 const CreateMailboxBody = z.object({
 	email: z.string().email(),
-	name: z.string().min(1),
-	settings: z.record(z.any()).optional(), // unvalidated — agentSystemPrompt goes straight to AI
+	name: z.string().min(1).max(200),
+	settings: MailboxSettingsSchema.optional(),
+});
+
+const PutMailboxBody = z.object({
+	settings: MailboxSettingsSchema,
 });
 
 const DraftBody = z.object({
-	to: z.string().optional(),
-	cc: z.string().optional(),
-	bcc: z.string().optional(),
-	subject: z.string().optional(),
-	body: z.string(),
-	in_reply_to: z.string().optional(),
-	thread_id: z.string().optional(),
-	draft_id: z.string().optional(),
+	to: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+	cc: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+	bcc: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+	subject: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+	body: z.string().max(MAX_BODY_LENGTH),
+	in_reply_to: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+	thread_id: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+	draft_id: z.string().max(MAX_SUBJECT_LENGTH).optional(),
 });
 
 // -- Helpers --------------------------------------------------------
@@ -70,17 +85,24 @@ app.use("/api/*", cors({
 	origin: (origin) => {
 		// Same-origin requests have no Origin header — allow them.
 		if (!origin) return origin;
-		// In development, allow localhost for Vite dev server.
-		try {
-			const url = new URL(origin);
-			if (url.hostname === "localhost" || url.hostname === "127.0.0.1") return origin;
-		} catch { /* invalid origin */ }
-		// Block all other cross-origin requests. The app is served from the
-		// same origin as the API, so legitimate browser requests never send
-		// an Origin header. Returning undefined omits Access-Control-Allow-Origin.
+		// Only the Vite dev server may make cross-origin API calls. Production
+		// is same-origin, so a localhost allowance there is unnecessary surface.
+		if (import.meta.env.DEV) {
+			try {
+				const url = new URL(origin);
+				if (url.hostname === "localhost" || url.hostname === "127.0.0.1") return origin;
+			} catch { /* invalid origin */ }
+		}
+		// Block all other cross-origin requests. Returning undefined omits
+		// Access-Control-Allow-Origin.
 		return undefined;
 	},
 }));
+app.use("/api/*", async (c, next) => {
+	await next();
+	c.res.headers.set("X-Content-Type-Options", "nosniff");
+	c.res.headers.set("Cache-Control", "no-store");
+});
 app.use("/api/v1/mailboxes/:mailboxId/*", requireMailbox);
 
 // -- Config ---------------------------------------------------------
@@ -106,6 +128,9 @@ app.post("/api/v1/mailboxes", async (c) => {
 	if (allowedAddresses.length > 0 && !allowedAddresses.map((a) => a.toLowerCase()).includes(email)) {
 		return c.json({ error: "Mailbox creation is restricted to configured EMAIL_ADDRESSES" }, 403);
 	}
+	if (!isAllowedEmailDomain(email, parseDomains(c.env.DOMAINS))) {
+		return c.json({ error: "Mailbox domain is not configured in DOMAINS" }, 403);
+	}
 	const key = `mailboxes/${email}.json`;
 	if (await c.env.BUCKET.head(key)) return c.json({ error: "Mailbox already exists" }, 409);
 	const defaultSettings = { fromName: name, forwarding: { enabled: false, email: "" }, signature: { enabled: false, text: "" }, autoReply: { enabled: false, subject: "", message: "" } };
@@ -125,7 +150,7 @@ app.get("/api/v1/mailboxes/:mailboxId", async (c) => {
 
 app.put("/api/v1/mailboxes/:mailboxId", async (c) => {
 	const mailboxId = c.req.param("mailboxId")!;
-	const { settings } = (await c.req.json()) as { settings: Record<string, unknown> };
+	const { settings } = PutMailboxBody.parse(await c.req.json());
 	const key = `mailboxes/${mailboxId}.json`;
 	if (!(await c.env.BUCKET.head(key))) return c.json({ error: "Not found" }, 404);
 	await c.env.BUCKET.put(key, JSON.stringify(settings));
@@ -136,7 +161,13 @@ app.delete("/api/v1/mailboxes/:mailboxId", async (c) => {
 	const mailboxId = c.req.param("mailboxId")!;
 	const key = `mailboxes/${mailboxId}.json`;
 	if (!(await c.env.BUCKET.head(key))) return c.json({ error: "Not found" }, 404);
-	await c.env.BUCKET.delete(key); // TODO: also delete DO data and R2 attachment blobs
+
+	// Remove the mailbox's Durable Object state and attachment blobs before
+	// dropping the R2 marker, so a deleted mailbox leaves no mail behind.
+	const stub = c.env.MAILBOX.get(c.env.MAILBOX.idFromName(mailboxId));
+	const emailIds = await stub.deleteMailbox();
+	await deleteAttachmentsForEmails(c.env.BUCKET, emailIds);
+	await c.env.BUCKET.delete(key);
 	return c.body(null, 204);
 });
 
@@ -172,7 +203,12 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 
 	let toStr: string, fromEmail: string, fromDomain: string;
 	try {
-		({ toStr, fromEmail, fromDomain } = validateSender(to, from, mailboxId));
+		({ toStr, fromEmail, fromDomain } = validateSender(
+			to,
+			from,
+			mailboxId,
+			parseDomains(c.env.DOMAINS),
+		));
 	} catch (e) {
 		if (e instanceof SenderValidationError) return c.json({ error: e.message }, 400);
 		throw e;
@@ -362,6 +398,11 @@ async function receiveEmail(event: { raw: ReadableStream; rawSize: number }, env
 		if (!mailboxId) { console.log(`Ignoring email: no recipient matches EMAIL_ADDRESSES.`); return; }
 	} else { mailboxId = allRecipients[0]; }
 	if (!mailboxId) throw new Error("received email with no valid recipient address");
+
+	if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+		console.log(`Ignoring email for ${mailboxId}: domain is not configured in DOMAINS.`);
+		return;
+	}
 
 	const messageId = crypto.randomUUID();
 	if (!(await env.BUCKET.head(`mailboxes/${mailboxId}.json`))) { console.log(`Ignoring email for ${mailboxId}: mailbox does not exist`); return; }

@@ -47,12 +47,77 @@ export interface AttachmentInfo {
 	disposition?: string | null;
 }
 
+// ── Limits ─────────────────────────────────────────────────────────
+
+export const MAX_SUBJECT_LENGTH = 998;
+export const MAX_BODY_LENGTH = 1024 * 1024; // 1 MiB of HTML or text
+export const MAX_ATTACHMENTS = 10;
+export const MAX_ATTACHMENT_BASE64_LENGTH = 7 * 1024 * 1024; // ~5 MiB decoded
+export const MAX_REFERENCES = 50;
+
 // ── Zod Schemas ────────────────────────────────────────────────────
 
 const RecipientFieldSchema = z.union([
 	z.string().email(),
-	z.array(z.string().email()).min(1),
+	z.array(z.string().email()).min(1).max(100),
 ]);
+
+/**
+ * Message IDs are interpolated into `In-Reply-To` / `References` headers.
+ * Reject whitespace, CR/LF, and angle brackets so a value cannot break out
+ * of the `<...>` wrapper or inject an additional header. UUIDs are accepted
+ * because emails without a Message-ID header are threaded by internal ID.
+ */
+export const MessageIdSchema = z
+	.string()
+	.trim()
+	.min(1)
+	.max(MAX_SUBJECT_LENGTH)
+	.regex(/^[^<>\s\r\n]+$/, "Invalid message ID");
+
+const Base64Schema = z
+	.string()
+	.max(MAX_ATTACHMENT_BASE64_LENGTH)
+	.regex(/^[A-Za-z0-9+/]*={0,2}$/, "Invalid base64 attachment content")
+	.refine((value) => value.length % 4 === 0, "Invalid base64 attachment length");
+
+const ForwardingSettingsSchema = z
+	.object({
+		enabled: z.boolean().optional(),
+		email: z.string().email().or(z.literal("")).optional(),
+	})
+	.catchall(z.unknown());
+
+const SignatureSettingsSchema = z
+	.object({
+		enabled: z.boolean().optional(),
+		text: z.string().max(10_000).optional(),
+		html: z.string().max(50_000).optional(),
+	})
+	.catchall(z.unknown());
+
+const AutoReplySettingsSchema = z
+	.object({
+		enabled: z.boolean().optional(),
+		subject: z.string().max(MAX_SUBJECT_LENGTH).optional(),
+		message: z.string().max(10_000).optional(),
+	})
+	.catchall(z.unknown());
+
+/**
+ * Per-mailbox settings. `agentSystemPrompt` is fed directly to the model as
+ * the system prompt, so it is length-bounded and type-checked here rather
+ * than being accepted as an arbitrary JSON blob.
+ */
+export const MailboxSettingsSchema = z
+	.object({
+		fromName: z.string().max(200).optional(),
+		agentSystemPrompt: z.string().max(8_000).optional(),
+		forwarding: ForwardingSettingsSchema.optional(),
+		signature: SignatureSettingsSchema.optional(),
+		autoReply: AutoReplySettingsSchema.optional(),
+	})
+	.catchall(z.unknown());
 
 export const ErrorResponseSchema = z.object({
 	error: z.string(),
@@ -65,25 +130,26 @@ export const SendEmailRequestSchema = z
 		bcc: RecipientFieldSchema.optional(),
 		from: z.union([
 			z.string().email(),
-			z.object({ email: z.string().email(), name: z.string() }),
+			z.object({ email: z.string().email(), name: z.string().max(200) }),
 		]),
-		subject: z.string(),
-		html: z.string().optional(),
-		text: z.string().optional(),
+		subject: z.string().max(MAX_SUBJECT_LENGTH),
+		html: z.string().max(MAX_BODY_LENGTH).optional(),
+		text: z.string().max(MAX_BODY_LENGTH).optional(),
 		attachments: z
 			.array(
 				z.object({
-					content: z.string(), // base64 encoded
-					filename: z.string(),
-					type: z.string(),
+					content: Base64Schema,
+					filename: z.string().min(1).max(255),
+					type: z.string().max(255),
 					disposition: z.enum(["attachment", "inline"]),
-					contentId: z.string().optional(),
+					contentId: z.string().max(MAX_SUBJECT_LENGTH).optional(),
 				}),
 			)
+			.max(MAX_ATTACHMENTS)
 			.optional(),
-		in_reply_to: z.string().optional(),
-		references: z.array(z.string()).optional(),
-		thread_id: z.string().optional(),
+		in_reply_to: MessageIdSchema.optional(),
+		references: z.array(MessageIdSchema).max(MAX_REFERENCES).optional(),
+		thread_id: z.string().max(MAX_SUBJECT_LENGTH).optional(),
 	})
 	.refine((data) => data.html || data.text, {
 		message: "Either 'html' or 'text' must be provided",

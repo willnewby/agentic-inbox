@@ -101,10 +101,14 @@ app.all("/agents/*", async (c) => {
 });
 
 // React Router catch-all: serves the SPA for all non-API routes
-app.all("*", (c) => {
-	return requestHandler(c.req.raw, {
+app.all("*", async (c) => {
+	const response = await requestHandler(c.req.raw, {
 		cloudflare: { env: c.env, ctx: c.executionCtx as ExecutionContext },
 	});
+	response.headers.set("X-Content-Type-Options", "nosniff");
+	response.headers.set("Referrer-Policy", "no-referrer");
+	response.headers.set("X-Frame-Options", "DENY");
+	return response;
 });
 
 // Export the Hono app as the default export with an email handler

@@ -55,3 +55,26 @@ export async function storeAttachments(
 	}
 	return results;
 }
+
+/**
+ * Delete every R2 object stored under `attachments/<emailId>/` for the given
+ * emails. Used when an email or an entire mailbox is deleted.
+ */
+export async function deleteAttachmentsForEmails(
+	bucket: Env["BUCKET"],
+	emailIds: string[],
+): Promise<void> {
+	for (const emailId of emailIds) {
+		let cursor: string | undefined;
+		do {
+			const list = await bucket.list({
+				prefix: `attachments/${emailId}/`,
+				cursor,
+			});
+			if (list.objects.length > 0) {
+				await bucket.delete(list.objects.map((object) => object.key));
+			}
+			cursor = list.truncated ? list.cursor : undefined;
+		} while (cursor);
+	}
+}

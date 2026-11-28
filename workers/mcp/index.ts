@@ -20,6 +20,7 @@ import {
 	toolMarkEmailRead,
 	toolMoveEmail,
 } from "../lib/tools";
+import { parseDomains, isAllowedEmailDomain } from "../lib/email-helpers";
 import { Folders, FOLDER_TOOL_DESCRIPTION, MOVE_FOLDER_TOOL_DESCRIPTION } from "../../shared/folders";
 import type { Env } from "../types";
 
@@ -75,6 +76,9 @@ export class EmailMCP extends McpAgent<Env> {
 		 * Returns an MCP error response if the mailbox is not found, or null if valid.
 		 */
 		const verifyMailbox = async (mailboxId: string) => {
+			if (!isAllowedEmailDomain(mailboxId, parseDomains(env.DOMAINS))) {
+				return mcpError(`Mailbox domain is not configured in DOMAINS.`);
+			}
 			const obj = await env.BUCKET.head(`mailboxes/${mailboxId}.json`);
 			if (!obj) {
 				return mcpError(`Mailbox "${mailboxId}" not found. Use list_mailboxes to see available mailboxes.`);
@@ -185,7 +189,7 @@ export class EmailMCP extends McpAgent<Env> {
 		// ── draft_reply ────────────────────────────────────────────
 		this.server.tool(
 			"draft_reply",
-			"Draft a reply to an email and save it to the Drafts folder. Does NOT send — saves a draft for review.",
+			"Draft a reply to an email and save it to the Drafts folder. Does NOT send — saves a draft for review. The `to` address must be the original sender; replies to any other address are rejected.",
 			{
 				mailboxId: z.string().describe("The mailbox email address"),
 				originalEmailId: z
@@ -313,7 +317,7 @@ export class EmailMCP extends McpAgent<Env> {
 		// ── send_reply ─────────────────────────────────────────────
 		this.server.tool(
 			"send_reply",
-			"Send a reply to an email. Only call after drafting and getting confirmation.",
+			"Send a reply to an email. Only call after drafting and getting confirmation. The `to` address must be the original sender; replies to any other address are rejected.",
 			{
 				mailboxId: z.string().describe("The mailbox email address to send from"),
 				originalEmailId: z

@@ -44,16 +44,36 @@ export async function listMailboxes(
 	});
 }
 
+// ── Domain Validation ──────────────────────────────────────────────
+
+/** Parse the comma-separated `DOMAINS` binding into lowercase domains. */
+export function parseDomains(raw: string | undefined | null): string[] {
+	return (raw || "")
+		.split(",")
+		.map((domain) => domain.trim().toLowerCase())
+		.filter(Boolean);
+}
+
+/** True when `email` belongs to one of `domains` (or no domains are configured). */
+export function isAllowedEmailDomain(email: string, domains: string[]): boolean {
+	if (domains.length === 0) return true;
+	const domain = email.split("@")[1]?.toLowerCase();
+	return Boolean(domain && domains.includes(domain));
+}
+
 // ── Sender Validation ──────────────────────────────────────────────
 
 /**
  * Normalise to/from addresses and validate the sender matches the mailbox.
+ * Also enforces the configured `DOMAINS` allowlist so a mailbox cannot be
+ * used to send from a domain the deployment does not own.
  * Returns the normalised values or throws with a user-facing message.
  */
 export function validateSender(
 	to: string | string[],
 	from: string | { email: string; name: string },
 	mailboxId: string,
+	allowedDomains: string[] = [],
 ): { toStr: string; fromEmail: string; fromDomain: string } {
 	const toStr = (Array.isArray(to) ? to.join(", ") : to).toLowerCase();
 	const fromEmail = (typeof from === "string" ? from : from.email).toLowerCase();
@@ -65,6 +85,10 @@ export function validateSender(
 	const fromDomain = fromEmail.split("@")[1];
 	if (!fromDomain) {
 		throw new SenderValidationError("Invalid sender email address");
+	}
+
+	if (!isAllowedEmailDomain(fromEmail, allowedDomains)) {
+		throw new SenderValidationError("Sender domain is not configured in DOMAINS");
 	}
 
 	return { toStr, fromEmail, fromDomain };
@@ -116,16 +140,35 @@ export function buildReferencesChain(original: EmailFull): {
 }
 
 /**
+ * Strip the angle-bracket wrapper from a message ID and reject anything that
+ * could break out of it or inject a header (CR/LF, whitespace, nested `<>`).
+ * Returns null for values that must not be placed in a header.
+ */
+export function sanitizeMessageId(value: string): string | null {
+	const trimmed = value.trim().replace(/^</, "").replace(/>$/, "");
+	return /^[^<>\s\r\n]+$/.test(trimmed) ? trimmed : null;
+}
+
+/**
  * Build threading headers (In-Reply-To + References) for the email binding.
+ * Invalid message IDs are dropped rather than passed through, so a caller
+ * cannot inject extra headers via `in_reply_to`/`references`.
  */
 export function buildThreadingHeaders(
 	originalMsgId: string,
 	references: string[],
 ): Record<string, string> {
+	const id = sanitizeMessageId(originalMsgId);
+	if (!id) return {};
+
+	const refs = references
+		.map(sanitizeMessageId)
+		.filter((ref): ref is string => ref !== null);
+
 	return {
-		"In-Reply-To": `<${originalMsgId}>`,
-		...(references.length > 0
-			? { References: references.map((r) => `<${r}>`).join(" ") }
+		"In-Reply-To": `<${id}>`,
+		...(refs.length > 0
+			? { References: refs.map((ref) => `<${ref}>`).join(" ") }
 			: {}),
 	};
 }

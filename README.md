@@ -78,6 +78,8 @@ npm run deploy
 
 Any user who passes the shared Cloudflare Access policy can access all mailboxes in this app by design. This includes the MCP server at `/mcp` -- external AI tools (Claude Code, Cursor, etc.) connected via MCP can operate on any mailbox by passing a `mailboxId` parameter. There is no per-mailbox authorization; the Cloudflare Access policy is the single trust boundary.
 
+`DOMAINS` is enforced server-side: mailboxes can only be created for, send from, and receive at domains listed there (`EMAIL_ADDRESSES`, when set, narrows creation to specific addresses). Agent and MCP replies are bound to the original sender, malformed message IDs are rejected before they reach threading headers, and deleting a mailbox removes its Durable Object state and R2 attachment blobs.
+
 ## Architecture
 
 ```

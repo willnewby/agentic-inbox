@@ -21,7 +21,19 @@ export type MailboxContext = {
 export const requireMailbox = createMiddleware<MailboxContext>(async (c, next) => {
 	const rawId = c.req.param("mailboxId");
 	if (!rawId) return c.json({ error: "Mailbox ID required" }, 400);
-	const mailboxId = decodeURIComponent(rawId);
+
+	let mailboxId: string;
+	try {
+		mailboxId = decodeURIComponent(rawId).toLowerCase();
+	} catch {
+		return c.json({ error: "Invalid mailbox ID" }, 400);
+	}
+
+	// Mailbox IDs are email addresses; reject anything else before it reaches
+	// R2 keys or a Durable Object name.
+	if (!/^[^@\s/]+@[^@\s/]+$/.test(mailboxId)) {
+		return c.json({ error: "Invalid mailbox ID" }, 400);
+	}
 
 	// Verify mailbox exists
 	const key = `mailboxes/${mailboxId}.json`;

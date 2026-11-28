@@ -553,11 +553,28 @@ export class MailboxDO extends DurableObject<Env> {
 			.all();
 
 		this.db
+			.delete(schema.attachments)
+			.where(eq(schema.attachments.email_id, id))
+			.run();
+
+		this.db
 			.delete(schema.emails)
 			.where(eq(schema.emails.id, id))
 			.run();
 
 		return emailAttachments;
+	}
+
+	/**
+	 * Delete all mailbox state and return the email IDs so the caller can
+	 * remove their R2 attachment blobs.
+	 */
+	async deleteMailbox(): Promise<string[]> {
+		const emailIds = [...this.ctx.storage.sql.exec("SELECT id FROM emails")]
+			.map((row) => row.id)
+			.filter((id): id is string => typeof id === "string");
+		await this.ctx.storage.deleteAll();
+		return emailIds;
 	}
 
 	async getAttachment(id: string) {
@@ -791,10 +808,13 @@ export class MailboxDO extends DurableObject<Env> {
 	 * Returns null if under limit, or an error message string if exceeded.
 	 */
 	async checkSendRateLimit(): Promise<string | null> {
+		// `date` is stored as an ISO-8601 string (`toISOString()`), so compare
+		// against an ISO-formatted cutoff. `datetime()` emits a space separator
+		// and would make every same-day send count as "within the last hour".
 		const hourRow = [...this.ctx.storage.sql.exec(
 			`SELECT COUNT(*) as cnt FROM emails
 			 WHERE folder_id = ?1
-			   AND date >= datetime('now', '-1 hour')`,
+			   AND date >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')`,
 			Folders.SENT,
 		)][0] as { cnt: number } | undefined;
 
@@ -805,7 +825,7 @@ export class MailboxDO extends DurableObject<Env> {
 		const dayRow = [...this.ctx.storage.sql.exec(
 			`SELECT COUNT(*) as cnt FROM emails
 			 WHERE folder_id = ?1
-			   AND date >= datetime('now', '-1 day')`,
+			   AND date >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')`,
 			Folders.SENT,
 		)][0] as { cnt: number } | undefined;
 
